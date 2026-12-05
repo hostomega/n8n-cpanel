@@ -25,8 +25,12 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 ## Manage
 
 ```
-~/n8n/n8n-cpanel.sh status|start|stop|restart|logs|update [version]|uninstall [--purge]
+~/n8n/n8n-cpanel.sh status|start|stop|restart|repair|logs|update [version]|uninstall [--purge]
 ```
+
+- Running the install command again is safe: on an existing install it refreshes the script,
+  fixes the setup (program files, proxy rule, cron, ports) and restarts n8n. Data is not touched.
+  With a different `--domain` it moves n8n to that domain. `repair` does the same without a domain.
 
 - `update` backs up `~/.n8n` to a tar first, and refreshes the script itself.
 - `uninstall` stops n8n, removes the cron and restores the old `.htaccess`; `--purge` also deletes the data.

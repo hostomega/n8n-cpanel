@@ -36,7 +36,7 @@ n8n installer and manager for a cPanel account (no root needed).
 
   bash n8n-cpanel.sh install --domain n8n.example.com [--db sqlite|postgres]
                              [--version stable] [--tz Asia/Dhaka] [--memory 512]
-  ~/n8n/n8n-cpanel.sh status|start|stop|restart|logs|update [version]
+  ~/n8n/n8n-cpanel.sh status|start|stop|restart|repair|logs|update [version]
   ~/n8n/n8n-cpanel.sh uninstall [--purge]      (--purge also deletes workflows/data)
 
 One-line install:
@@ -272,9 +272,9 @@ install() {
       *) die "unknown option $1";;
     esac
   done
+  if [ -f "$ENV_FILE" ]; then repair "$DOMAIN" "$version"; return; fi
   [ -n "$DOMAIN" ] || die "use --domain n8n.example.com"
   case "$db" in sqlite|postgres) ;; *) die "--db must be sqlite or postgres";; esac
-  [ ! -f "$ENV_FILE" ] || die "n8n is already installed here ($ENV_FILE). Use update, or uninstall first."
   need uapi; need crontab; need curl; need openssl
 
   fetch_meta "$version"
@@ -324,18 +324,56 @@ EOF
   write_htaccess
   start
   cron_install
+  wait_ready "Open it in your browser and create the owner account."
+}
 
+wait_ready() { # wait_ready <extra line to print on success>
   say "Waiting for n8n to come up ..."
   local i; for i in $(seq 1 60); do health && break; sleep 3; done
   if health; then
     say ""
     say "n8n is running: https://$DOMAIN/"
-    say "Open it in your browser and create the owner account."
+    say "$1"
     say "If the browser warns about the certificate, wait until cPanel AutoSSL has issued one"
     say "(the domain must already point to this server)."
   else
     say "n8n did not answer yet. Check: ~/n8n/n8n-cpanel.sh status   and   tail -50 $LOG_DIR/n8n.log"
   fi
+}
+
+repair() { # repair [requested domain] [version]: re-run of install on an existing install
+  local want="${1:-}" version="${2:-stable}" nodedir
+  DOMAIN=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE")
+  PORT=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE")
+  need uapi; need crontab; need curl
+  save_self
+  if [ -n "$want" ] && [ "$want" != "$DOMAIN" ]; then
+    say "n8n is installed for $DOMAIN; moving it to $want (workflows and data are kept)."
+    restore_htaccess "$DOMAIN"
+    DOMAIN="$want"; ensure_domain
+    sed -i -e "s#^N8N_HOST=.*#N8N_HOST=$DOMAIN#" -e "s#^WEBHOOK_URL=.*#WEBHOOK_URL=https://$DOMAIN/#" \
+           -e "s#^N8N_EDITOR_BASE_URL=.*#N8N_EDITOR_BASE_URL=https://$DOMAIN/#" "$ENV_FILE"
+  else
+    say "n8n is already installed for $DOMAIN: updating the script, checking the setup and restarting."
+  fi
+  nodedir=$(sed -n 's/^NODE_DIR=//p' "$ENV_FILE")
+  if [ ! -x "$nodedir/node" ]; then # Node path changed on the server
+    nodedir=$(node_bin_dir 24); sed -i "s#^NODE_DIR=.*#NODE_DIR=$nodedir#" "$ENV_FILE"; say "Node path updated: $nodedir"
+  fi
+  export PATH="$nodedir:$PATH"
+  if [ ! -x "$APP/node_modules/.bin/n8n" ]; then
+    say "n8n program files are missing; downloading them again."
+    fetch_meta "$version"; bundle_install
+  fi
+  DOCROOT=$(domain_docroot "$DOMAIN")
+  if [ -n "$DOCROOT" ] && ! grep -q "127.0.0.1:$PORT/" "$DOCROOT/.htaccess" 2>/dev/null; then
+    say "Proxy rule in $DOCROOT/.htaccess was missing or wrong; writing it again."
+    write_htaccess
+  fi
+  cron_install >/dev/null
+  stop >/dev/null 2>&1 || true
+  start
+  wait_ready "Your workflows and data in ~/.n8n are unchanged."
 }
 
 update() {
@@ -354,15 +392,17 @@ update() {
   else rm -f "$SELF.new"; fi
 }
 
+restore_htaccess() { # put back the domain's .htaccess from before n8n
+  local docroot; [ -n "${1:-}" ] || return 0
+  docroot=$(domain_docroot "$1")
+  if [ -n "$docroot" ] && grep -q 'n8n-cpanel' "$docroot/.htaccess" 2>/dev/null; then
+    if [ -f "$docroot/.htaccess.before-n8n" ]; then mv -f "$docroot/.htaccess.before-n8n" "$docroot/.htaccess"; else rm -f "$docroot/.htaccess"; fi
+  fi
+}
+
 uninstall() {
   stop; cron_remove
-  local domain docroot; domain=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE" 2>/dev/null || true)
-  if [ -n "$domain" ]; then
-    docroot=$(domain_docroot "$domain")
-    if [ -n "$docroot" ] && grep -q 'n8n-cpanel' "$docroot/.htaccess" 2>/dev/null; then
-      if [ -f "$docroot/.htaccess.before-n8n" ]; then mv -f "$docroot/.htaccess.before-n8n" "$docroot/.htaccess"; else rm -f "$docroot/.htaccess"; fi
-    fi
-  fi
+  restore_htaccess "$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE" 2>/dev/null || true)"
   rm -rf "$APP/node_modules" "$APP/package.json" "$APP/package-lock.json"
   if [ "${1:-}" = "--purge" ]; then
     rm -rf "$HOME/.n8n" "$APP"
@@ -374,6 +414,7 @@ uninstall() {
 
 case "${1:-}" in
   install)   shift; install "$@";;
+  repair)    [ -f "$ENV_FILE" ] || die "n8n is not installed"; repair "" "${2:-stable}";;
   start)     start;;
   stop)      stop;;
   restart)   stop; start;;
