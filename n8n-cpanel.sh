@@ -165,9 +165,22 @@ cron_remove() { { crontab -l 2>/dev/null || true; } | { grep -vF "$CRON_TAG" || 
 
 is_running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; }
 
+port_busy() { (echo > "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+broker_port_check() { # n8n's task broker needs its own port; the default 5679 is shared by every account
+  local bp; bp=$(sed -n 's/^N8N_RUNNERS_BROKER_PORT=//p' "$ENV_FILE")
+  if [ -z "$bp" ] || port_busy "$bp"; then
+    bp=$(free_port)
+    sed -i '/^N8N_RUNNERS_BROKER_PORT=/d;/^N8N_RUNNERS_BROKER_LISTEN_ADDRESS=/d' "$ENV_FILE"
+    printf 'N8N_RUNNERS_BROKER_PORT=%s\nN8N_RUNNERS_BROKER_LISTEN_ADDRESS=127.0.0.1\n' "$bp" >> "$ENV_FILE"
+    say "Task broker port set to $bp"
+  fi
+}
+
 start() {
   [ -f "$ENV_FILE" ] || die "n8n is not installed (no $ENV_FILE)"
   if is_running; then say "n8n is already running (pid $(cat "$PID_FILE"))"; return; fi
+  broker_port_check
   use_node
   mkdir -p "$LOG_DIR"
   # keep the log small: rotate at 20 MB, keep one old copy
@@ -274,6 +287,7 @@ install() {
 
   ensure_domain
   PORT=$(free_port)
+  BROKER_PORT=$(free_port); [ "$BROKER_PORT" != "$PORT" ] || BROKER_PORT=$(free_port)
 
   local dbenv=""
   if [ "$db" = postgres ]; then say "Creating PostgreSQL database ..."; dbenv=$(setup_postgres); fi
@@ -287,6 +301,8 @@ NODE_DIR=$nodedir
 N8N_HOST=$DOMAIN
 N8N_PROTOCOL=https
 N8N_PORT=$PORT
+N8N_RUNNERS_BROKER_PORT=$BROKER_PORT
+N8N_RUNNERS_BROKER_LISTEN_ADDRESS=127.0.0.1
 N8N_LISTEN_ADDRESS=127.0.0.1
 WEBHOOK_URL=https://$DOMAIN/
 N8N_EDITOR_BASE_URL=https://$DOMAIN/
