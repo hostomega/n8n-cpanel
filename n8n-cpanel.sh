@@ -167,21 +167,44 @@ is_running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; }
 
 port_busy() { (echo > "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-broker_port_check() { # n8n's task broker needs its own port; the default 5679 is shared by every account
-  local bp; bp=$(sed -n 's/^N8N_RUNNERS_BROKER_PORT=//p' "$ENV_FILE")
-  if [ -z "$bp" ] || port_busy "$bp"; then
-    bp=$(free_port)
-    sed -i '/^N8N_RUNNERS_BROKER_PORT=/d;/^N8N_RUNNERS_BROKER_LISTEN_ADDRESS=/d' "$ENV_FILE"
-    printf 'N8N_RUNNERS_BROKER_PORT=%s\nN8N_RUNNERS_BROKER_LISTEN_ADDRESS=127.0.0.1\n' "$bp" >> "$ENV_FILE"
-    say "Task broker port set to $bp"
+# Every account gets its own fixed pair of ports, derived from its UID (UIDs are unique on a
+# server): main = 20000 + 2*(uid % 10000), task broker = main + 1. A random free port is only
+# used when the preferred one is taken by some other program.
+uid_port() { echo $(( 20000 + 2 * ($(id -u) % 10000) + ${1:-0} )); }
+
+pick_port() { # pick_port <preferred> <current> <avoid>: preferred if free, else current if free, else random
+  local p
+  for p in "$1" "${2:-}"; do
+    [ -n "$p" ] && [ "$p" != "${3:-}" ] && ! port_busy "$p" && { echo "$p"; return; }
+  done
+  for p in $(seq 1 20); do p=$(free_port); [ "$p" != "${3:-}" ] && { echo "$p"; return; }; done
+  die "no free local port found"
+}
+
+set_env() { # set_env KEY VALUE (replace or append in n8n.env)
+  if grep -q "^$1=" "$ENV_FILE"; then sed -i "s#^$1=.*#$1=$2#" "$ENV_FILE"; else printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"; fi
+}
+
+ports_check() { # run before every start: make sure our two ports are free, move them if not
+  local cur bcur p bp
+  cur=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE")
+  bcur=$(sed -n 's/^N8N_RUNNERS_BROKER_PORT=//p' "$ENV_FILE")
+  p=$(pick_port "$(uid_port 0)" "$cur")
+  bp=$(pick_port "$(uid_port 1)" "$bcur" "$p")
+  [ "$bp" = "$bcur" ] || { set_env N8N_RUNNERS_BROKER_PORT "$bp"; say "Task broker port: $bp"; }
+  set_env N8N_RUNNERS_BROKER_LISTEN_ADDRESS 127.0.0.1
+  if [ "$p" != "$cur" ]; then
+    set_env N8N_PORT "$p"; PORT="$p"; say "n8n port: $p"
+    DOMAIN=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE"); DOCROOT=$(domain_docroot "$DOMAIN")
+    if [ -n "$DOCROOT" ]; then write_htaccess; say "Proxy rule in $DOCROOT/.htaccess updated"; fi
   fi
 }
 
 start() {
   [ -f "$ENV_FILE" ] || die "n8n is not installed (no $ENV_FILE)"
   if is_running; then say "n8n is already running (pid $(cat "$PID_FILE"))"; return; fi
-  broker_port_check
   use_node
+  ports_check
   mkdir -p "$LOG_DIR"
   # keep the log small: rotate at 20 MB, keep one old copy
   [ -f "$LOG_DIR/n8n.log" ] && [ "$(stat -c %s "$LOG_DIR/n8n.log")" -gt 20971520 ] && mv -f "$LOG_DIR/n8n.log" "$LOG_DIR/n8n.log.1"
@@ -286,8 +309,8 @@ install() {
   save_self
 
   ensure_domain
-  PORT=$(free_port)
-  BROKER_PORT=$(free_port); [ "$BROKER_PORT" != "$PORT" ] || BROKER_PORT=$(free_port)
+  PORT=$(pick_port "$(uid_port 0)")
+  BROKER_PORT=$(pick_port "$(uid_port 1)" "" "$PORT")
 
   local dbenv=""
   if [ "$db" = postgres ]; then say "Creating PostgreSQL database ..."; dbenv=$(setup_postgres); fi

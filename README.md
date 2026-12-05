@@ -44,6 +44,13 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 | docroot `.htaccess` | proxy rule; the previous one is kept as `.htaccess.before-n8n` |
 | crontab | `*/5 ensure` and `@reboot` keepalive |
 
+## Ports
+
+Each account gets its own pair of local ports from its UID (unique per server):
+n8n on `20000 + 2*(uid % 10000)` and the task broker on the next port. Before every start the
+script checks both; if another program holds one, it picks a free port and updates `.htaccess`.
+It moves back to the UID ports once they are free again.
+
 ## Server requirements
 
 - CloudLinux alt-nodejs 24 (`/opt/alt/alt-nodejs24`), glibc ≥ 2.34, x86_64.
