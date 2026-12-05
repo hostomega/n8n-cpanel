@@ -376,6 +376,7 @@ N8N_DIAGNOSTICS_ENABLED=false
 EXECUTIONS_DATA_PRUNE=true
 EXECUTIONS_DATA_MAX_AGE=168
 N8N_RUNNERS_MAX_CONCURRENCY=2
+N8N_RUNNERS_STDLIB_ALLOW=*
 UV_THREADPOOL_SIZE=2
 NODE_OPTIONS=--max-old-space-size=$mem
 ${dbenv}
@@ -432,6 +433,8 @@ repair() { # repair [requested domain] [version]: re-run of install on an existi
     write_htaccess
   fi
   python_setup
+  # Python Code nodes: allow standard-library imports unless the owner already chose a value
+  grep -q '^N8N_RUNNERS_STDLIB_ALLOW=' "$ENV_FILE" || set_env N8N_RUNNERS_STDLIB_ALLOW '*'
   cron_install >/dev/null
   stop >/dev/null 2>&1 || true
   start

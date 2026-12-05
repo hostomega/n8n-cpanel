@@ -64,9 +64,11 @@ If the server has Python 3.13 or newer (CloudLinux `alt-python313`, or a system 
 installer also sets up n8n's native Python runner in its own virtualenv, so the Code node can run
 Python as well as JavaScript. Without Python 3.13+ the Code node runs JavaScript only.
 
-n8n blocks all `import`s in Python code by default. To allow standard-library modules, add a line
-to `~/n8n/n8n.env` and restart, for example `N8N_RUNNERS_STDLIB_ALLOW=json,math,datetime,re`
-(or `*` for all).
+The installer sets `N8N_RUNNERS_STDLIB_ALLOW=*` in `~/n8n/n8n.env`, so Python code can import
+any standard-library module (`json`, `math`, `datetime`, `re`, ...). n8n's own default blocks all
+imports; to go back to that, or to allow only some modules, edit the line (for example
+`N8N_RUNNERS_STDLIB_ALLOW=json,math`, or leave the value empty) and restart. Third-party packages
+such as `requests` are not included.
 
 Existing installs get Python by running the install command again, or `~/n8n/n8n-cpanel.sh repair`.
 
