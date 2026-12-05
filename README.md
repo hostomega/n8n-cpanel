@@ -111,9 +111,19 @@ It moves back to the UID ports once they are free again.
 
 ## Bundles and releases
 
-`build-bundle.sh` builds the bundle in an AlmaLinux 9 container (Node 24, same glibc as the servers)
-and uploads it to https://dl.hostomega.com (`latest.json`, `versions/<v>.json`, `bundles/*.tar.gz`
-with sha256). `publish.sh` pushes this repo and copies `n8n-cpanel.sh` to `dl.hostomega.com/n8n.sh`.
+`build-bundle.sh` builds the bundle in an AlmaLinux 9 x86_64 container (Node 24, same glibc as the
+servers) and uploads it to https://dl.hostomega.com (`latest.json`, `versions/<v>.json`,
+`bundles/*.tar.gz` with sha256, `python/task-runner-python-<v>.tar.gz`). It runs on a Linux build
+server, or on a Mac with podman (`brew install podman`; about 20 minutes on Apple Silicon because
+the container is emulated):
+
+```bash
+bash build-bundle.sh stable              # build the current stable n8n and upload it
+NO_UPLOAD=1 bash build-bundle.sh stable  # build only, files stay in build/out/
+```
+
+`publish.sh` pushes this repo and copies `n8n-cpanel.sh` to `dl.hostomega.com/n8n.sh`.
+Accounts then update with `~/n8n/n8n-cpanel.sh update`.
 
 ## Limits
 
