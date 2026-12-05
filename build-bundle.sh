@@ -8,6 +8,7 @@
 #
 # Uploads to the bucket:
 #   bundles/n8n-<version>-node<major>-linux-x64-glibc2.34.tar.gz (+ .sha256)
+#   python/task-runner-python-<version>.tar.gz   (source of n8n's Python runner)
 #   latest.json   (only when building the "stable" tag)
 set -euo pipefail
 SPEC="${1:-stable}"
@@ -49,6 +50,21 @@ put() { # put <local file> <key> <content-type>
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" -H "Content-Type: $3" -T "$1" "$R2_ENDPOINT/$R2_BUCKET/$2"
 }
 put "$OUT/$NAME.tar.gz" "bundles/$NAME.tar.gz" application/gzip
+
+# Python runner for the Code node: it is in the n8n repository, not in the npm package.
+# The installer builds a venv for it on the server. Missing it only disables Python, so do not fail.
+PYT="$OUT/task-runner-python-$VERSION.tar.gz"; PYS=$(mktemp -d)
+if curl -fsSL "https://codeload.github.com/n8n-io/n8n/tar.gz/refs/tags/n8n@$VERSION" |
+     tar -xz -C "$PYS" --strip-components=3 --wildcards \
+       '*/packages/@n8n/task-runner-python/src' '*/packages/@n8n/task-runner-python/pyproject.toml' &&
+   [ -f "$PYS/task-runner-python/src/main.py" ]; then
+  tar -C "$PYS" -czf "$PYT" task-runner-python
+  put "$PYT" "python/task-runner-python-$VERSION.tar.gz" application/gzip
+  echo "Uploaded Python runner for $VERSION"
+else
+  echo "WARNING: could not fetch the Python runner source for $VERSION (Python Code nodes will be off)"
+fi
+rm -rf "$PYS"
 put "$OUT/$NAME.tar.gz.sha256" "bundles/$NAME.tar.gz.sha256" text/plain
 SHA=$(cat "$OUT/$NAME.tar.gz.sha256")
 printf '{ "version": "%s", "node_major": %s, "url": "%s/bundles/%s.tar.gz", "sha256": "%s" }\n' \

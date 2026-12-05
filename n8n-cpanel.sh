@@ -209,6 +209,7 @@ start() {
   # keep the log small: rotate at 20 MB, keep one old copy
   [ -f "$LOG_DIR/n8n.log" ] && [ "$(stat -c %s "$LOG_DIR/n8n.log")" -gt 20971520 ] && mv -f "$LOG_DIR/n8n.log" "$LOG_DIR/n8n.log.1"
   ( set -a; . "$ENV_FILE"; set +a
+    [ -x "$PY_DIR/.venv/bin/python3" ] && PATH="$PY_DIR/.venv/bin:$PATH"
     cd "$APP"
     exec setsid nohup "$APP/node_modules/.bin/n8n" start >> "$LOG_DIR/n8n.log" 2>&1 < /dev/null ) &
   echo $! > "$PID_FILE"
@@ -265,6 +266,42 @@ fetch_meta() { # fetch_meta <version|stable>  -> sets B_VERSION B_NODE B_URL B_S
   [ -n "$B_VERSION" ] && [ -n "$B_URL" ] || die "bad bundle metadata at $url"
 }
 
+# ---------- Python for the Code node ---------------------------------------------
+
+PY_DIR="$APP/node_modules/@n8n/task-runner-python"
+
+python_bin() { # newest Python >= 3.13 (CloudLinux alt-python or the system one), empty if none
+  local c best="" bestv=0 v
+  for c in /opt/alt/python3*/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    v=$("$c" -c 'import sys;print(sys.version_info[0]*1000+sys.version_info[1])' 2>/dev/null) || continue
+    if [ "$v" -ge 3013 ] && [ "$v" -gt "$bestv" ]; then best="$c"; bestv="$v"; fi
+  done
+  echo "$best"
+}
+
+python_setup() { # optional: n8n's Python runner is not in the npm package, so add it here
+  local py ver tgz deps
+  if "$PY_DIR/.venv/bin/python" -c 'import websockets' 2>/dev/null; then return 0; fi
+  py=$(python_bin)
+  if [ -z "$py" ]; then say "Note: no Python 3.13+ on this server, so the Code node runs JavaScript only."; return 0; fi
+  ver=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$APP/node_modules/n8n/package.json" | head -1)
+  say "Setting up Python for the Code node ($("$py" -V 2>&1)) ..."
+  tgz="$APP/.pyrunner.tar.gz"
+  if ! curl -fsSL -m 120 -o "$tgz" "$BUNDLE_BASE/python/task-runner-python-$ver.tar.gz" 2>>"$LOG_DIR/install.log"; then
+    rm -f "$tgz"; say "Note: no Python runner published for n8n $ver; the Code node runs JavaScript only."; return 0
+  fi
+  rm -rf "$PY_DIR"; mkdir -p "$(dirname "$PY_DIR")"
+  if tar -xzf "$tgz" -C "$(dirname "$PY_DIR")" && "$py" -m venv "$PY_DIR/.venv" >>"$LOG_DIR/install.log" 2>&1; then
+    deps=$("$PY_DIR/.venv/bin/python" -c 'import tomllib,sys;print("\n".join(tomllib.load(open(sys.argv[1],"rb"))["project"]["dependencies"]))' "$PY_DIR/pyproject.toml")
+    if printf '%s\n' "$deps" | xargs -d '\n' "$PY_DIR/.venv/bin/python" -m pip install -q --disable-pip-version-check >>"$LOG_DIR/install.log" 2>&1; then
+      rm -f "$tgz"; say "Python is ready for the Code node."; return 0
+    fi
+  fi
+  rm -rf "$PY_DIR" "$tgz"
+  say "Note: Python setup failed (see $LOG_DIR/install.log); the Code node runs JavaScript only."
+}
+
 bundle_install() { # download, verify and unpack the bundle for $B_VERSION into $APP
   local tgz="$APP/.download.tar.gz" stage="$APP/.stage"
   say "Downloading n8n $B_VERSION bundle ..."
@@ -280,6 +317,7 @@ bundle_install() { # download, verify and unpack the bundle for $B_VERSION into 
   cp -f "$stage/n8n/package.json" "$APP/package.json"
   rm -rf "$stage" "$APP/node_modules.old" "$APP/package-lock.json"
   say "Installed n8n $B_VERSION"
+  python_setup
 }
 
 install() {
@@ -393,6 +431,7 @@ repair() { # repair [requested domain] [version]: re-run of install on an existi
     say "Proxy rule in $DOCROOT/.htaccess was missing or wrong; writing it again."
     write_htaccess
   fi
+  python_setup
   cron_install >/dev/null
   stop >/dev/null 2>&1 || true
   start

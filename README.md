@@ -58,6 +58,18 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 | docroot `.htaccess` | proxy rule; the previous one is kept as `.htaccess.before-n8n` |
 | crontab | `*/5 ensure` and `@reboot` keepalive |
 
+## Python in the Code node
+
+If the server has Python 3.13 or newer (CloudLinux `alt-python313`, or a system `python3`), the
+installer also sets up n8n's native Python runner in its own virtualenv, so the Code node can run
+Python as well as JavaScript. Without Python 3.13+ the Code node runs JavaScript only.
+
+n8n blocks all `import`s in Python code by default. To allow standard-library modules, add a line
+to `~/n8n/n8n.env` and restart, for example `N8N_RUNNERS_STDLIB_ALLOW=json,math,datetime,re`
+(or `*` for all).
+
+Existing installs get Python by running the install command again, or `~/n8n/n8n-cpanel.sh repair`.
+
 ## Ports
 
 Each account gets its own pair of local ports from its UID (unique per server):
@@ -71,6 +83,7 @@ It moves back to the UID ports once they are free again.
 - Per account: about 650 MB RAM in use (a 1 GB LVE limit is enough), ~20 threads.
 - mod_proxy allowed for `.htaccess` `[P]` rules.
 - Shell access enabled for the cPanel user (cPanel Terminal or SSH).
+- Optional: Python 3.13+ (`/opt/alt/python313`) for Python in the Code node.
 
 ## Bundles and releases
 
