@@ -162,7 +162,7 @@ EOF
 
 cron_install() { # an account without a crontab makes "crontab -l" fail, which is fine here
   ( { crontab -l 2>/dev/null || true; } | { grep -vF "$CRON_TAG" || true; }
-    echo "*/5 * * * * $SELF ensure >/dev/null 2>&1 $CRON_TAG"
+    echo "* * * * * $SELF ensure >/dev/null 2>&1 $CRON_TAG"
     echo "@reboot sleep 60; $SELF ensure >/dev/null 2>&1 $CRON_TAG" ) | crontab -
 }
 cron_remove() { { crontab -l 2>/dev/null || true; } | { grep -vF "$CRON_TAG" || true; } | crontab - || true; }
@@ -408,12 +408,17 @@ EXECUTIONS_DATA_MAX_AGE=168
 N8N_RUNNERS_MAX_CONCURRENCY=2
 N8N_RUNNERS_STDLIB_ALLOW=*
 NODE_FUNCTION_ALLOW_BUILTIN=*
+NODE_ENV=production
+N8N_RELEASE_TYPE=stable
+N8N_PAYLOAD_SIZE_MAX=8
+N8N_RESTRICT_FILE_ACCESS_TO=$HOME/n8n-files
 UV_THREADPOOL_SIZE=2
 NODE_OPTIONS=--max-old-space-size=$mem
 ${dbenv}
 EOF
   umask 022
 
+  mkdir -p "$HOME/n8n-files"
   write_htaccess
   start
   cron_install
@@ -432,6 +437,17 @@ wait_ready() { # wait_ready <extra line to print on success>
   else
     say "n8n did not answer yet. Check: ~/n8n/n8n-cpanel.sh status   and   tail -50 $LOG_DIR/n8n.log"
   fi
+}
+
+env_defaults() { # settings added after the first release: add each one unless the owner already set it
+  local kv k
+  for kv in 'N8N_RUNNERS_STDLIB_ALLOW=*' 'NODE_FUNCTION_ALLOW_BUILTIN=*' \
+            'NODE_ENV=production' 'N8N_RELEASE_TYPE=stable' \
+            'N8N_PAYLOAD_SIZE_MAX=8' "N8N_RESTRICT_FILE_ACCESS_TO=$HOME/n8n-files"; do
+    k=${kv%%=*}
+    grep -q "^$k=" "$ENV_FILE" || set_env "$k" "${kv#*=}"
+  done
+  mkdir -p "$HOME/n8n-files"
 }
 
 repair() { # repair [requested domain] [version]: re-run of install on an existing install
@@ -469,9 +485,7 @@ repair() { # repair [requested domain] [version]: re-run of install on an existi
     write_htaccess
   fi
   python_setup
-  # Code nodes: allow built-in modules (JS) and standard-library imports (Python) unless the owner chose a value
-  grep -q '^N8N_RUNNERS_STDLIB_ALLOW=' "$ENV_FILE" || set_env N8N_RUNNERS_STDLIB_ALLOW '*'
-  grep -q '^NODE_FUNCTION_ALLOW_BUILTIN=' "$ENV_FILE" || set_env NODE_FUNCTION_ALLOW_BUILTIN '*'
+  env_defaults
   cron_install >/dev/null
   stop >/dev/null 2>&1 || true
   start

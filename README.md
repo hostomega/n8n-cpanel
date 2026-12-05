@@ -56,7 +56,8 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 | `~/n8n/` | program (node_modules), `n8n.env` (settings + encryption key), `logs/`, a copy of the script |
 | `~/.n8n/` | data: SQLite DB, credentials, settings |
 | docroot `.htaccess` | proxy rule; the previous one is kept as `.htaccess.before-n8n` |
-| crontab | `*/5 ensure` and `@reboot` keepalive |
+| crontab | keepalive: `ensure` every minute and at `@reboot` |
+| `~/n8n-files/` | the only folder workflows may read and write files in |
 
 ## Code node defaults
 
@@ -64,6 +65,18 @@ The installer sets `NODE_FUNCTION_ALLOW_BUILTIN=*` (JavaScript code may `require
 modules such as `crypto`) and `N8N_RUNNERS_STDLIB_ALLOW=*` (Python, see below). Edit or empty the
 lines in `~/n8n/n8n.env` and restart to tighten this. Binary data (files in workflows) is stored
 on disk, which is n8n's default.
+
+## Other defaults set by the installer
+
+| Setting | Why |
+|---|---|
+| `NODE_ENV=production`, `N8N_RELEASE_TYPE=stable` | no stack traces with server paths in error responses, no "[DEV]" in the page title |
+| `N8N_PAYLOAD_SIZE_MAX=8` (MB) | a larger request body is refused instead of exhausting the account's memory and taking n8n down |
+| `N8N_RESTRICT_FILE_ACCESS_TO=~/n8n-files` | file nodes work inside this folder only |
+
+All of them are lines in `~/n8n/n8n.env`; change a value and restart. A line that is already there
+is never overwritten by `install` or `repair`. With a 1 GB memory limit keep the payload limit
+low; raise it only together with the account's memory limit.
 
 ## Python in the Code node
 
