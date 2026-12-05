@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# n8n installer and manager for a cPanel account on CloudLinux (no root needed).
+#
+# n8n runs as a normal background process of the account, listening on 127.0.0.1,
+# and Apache reaches it through a reverse proxy rule in the domain's .htaccess.
+# A cron job restarts it if it stops (for example after a server reboot).
+#
+# One-line install:
+#   curl -fsSL https://dl.hostomega.com/n8n.sh | bash -s -- install --domain n8n.example.com
+#
+# Usage:
+#   bash n8n-cpanel.sh install --domain n8n.example.com [--db sqlite|postgres]
+#                              [--version stable] [--tz Asia/Dhaka] [--memory 512]
+#   ~/n8n/n8n-cpanel.sh status|start|stop|restart|logs|update [version]
+#   ~/n8n/n8n-cpanel.sh uninstall [--purge]      (--purge also deletes workflows/data)
+#
+# Files:
+#   ~/n8n/                 app (node_modules), this script, n8n.env, logs/
+#   ~/.n8n/                n8n data (SQLite database, encryption key, settings)
+set -euo pipefail
+
+APP="$HOME/n8n"
+ENV_FILE="$APP/n8n.env"
+LOG_DIR="$APP/logs"
+PID_FILE="$APP/n8n.pid"
+CRON_TAG="# n8n-cpanel keepalive"
+SELF="$APP/n8n-cpanel.sh"
+SCRIPT_URL="${N8N_SCRIPT_URL:-https://dl.hostomega.com/n8n.sh}"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not available on this server"; }
+
+usage() { cat <<'EOF2'
+n8n installer and manager for a cPanel account (no root needed).
+
+  bash n8n-cpanel.sh install --domain n8n.example.com [--db sqlite|postgres]
+                             [--version stable] [--tz Asia/Dhaka] [--memory 512]
+  ~/n8n/n8n-cpanel.sh status|start|stop|restart|logs|update [version]
+  ~/n8n/n8n-cpanel.sh uninstall [--purge]      (--purge also deletes workflows/data)
+
+One-line install:
+  curl -fsSL https://dl.hostomega.com/n8n.sh | bash -s -- install --domain n8n.example.com
+EOF2
+}
+
+save_self() { # keep a copy of this script in ~/n8n for cron and later commands
+  local tmp="$SELF.new"
+  if [ -f "$0" ] && grep -q 'n8n-cpanel keepalive' "$0" 2>/dev/null; then
+    [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" = "$SELF" ] && return 0
+    cp -f "$0" "$tmp"
+  else # run through a pipe (curl ... | bash): fetch the script itself
+    curl -fsSL -m 60 "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; die "cannot download $SCRIPT_URL"; }
+  fi
+  grep -q 'n8n-cpanel keepalive' "$tmp" || { rm -f "$tmp"; die "downloaded script looks wrong"; }
+  chmod 700 "$tmp"; mv -f "$tmp" "$SELF"
+}
+
+# ---------- Node.js -------------------------------------------------------------
+
+node_bin_dir() { # highest CloudLinux alt-nodejs that satisfies the given major version
+  local want="$1" d v best="" bestv=0
+  for d in /opt/alt/alt-nodejs*/root/usr/bin; do
+    [ -x "$d/node" ] || continue
+    v=$("$d/node" -p 'process.versions.node.split(".")[0]' 2>/dev/null) || continue
+    if [ "$v" -ge "$want" ] && [ "$v" -gt "$bestv" ]; then best="$d"; bestv="$v"; fi
+  done
+  [ -n "$best" ] || die "no Node.js >= $want found under /opt/alt (ask your host to enable it)"
+  echo "$best"
+}
+
+use_node() { # put the right node/npm first in PATH
+  local dir
+  if [ -f "$ENV_FILE" ] && grep -q '^NODE_DIR=' "$ENV_FILE"; then
+    dir=$(sed -n 's/^NODE_DIR=//p' "$ENV_FILE")
+  else
+    dir=$(node_bin_dir "${1:-24}")
+  fi
+  export PATH="$dir:$PATH"
+}
+
+json() { # json '<js expression on d>'  (reads JSON on stdin; node is our only JSON tool)
+  command -v node >/dev/null 2>&1 || use_node
+  node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const d=JSON.parse(s);const r=('"$1"');if(r!==undefined)console.log(typeof r==="object"?JSON.stringify(r):r)})'
+}
+
+# ---------- cPanel helpers ------------------------------------------------------
+
+uapi_json() { uapi --output=json "$@"; }
+
+uapi_ok() { # uapi_ok <module> <function> [k=v ...]  -> exit 1 and print errors when it fails
+  local out
+  out=$(uapi_json "$@")
+  if [ "$(printf '%s' "$out" | json 'd.result.status')" != "1" ]; then
+    printf '%s' "$out" | json '(d.result.errors||[]).join("; ")' >&2
+    return 1
+  fi
+}
+
+domain_docroot() { # docroot of a domain in this account, empty if the account does not have it
+  uapi_json DomainInfo single_domain_data domain="$1" 2>/dev/null |
+    json 'd.result.status==1 && d.result.data ? d.result.data.documentroot : ""'
+}
+
+ensure_domain() { # make sure $DOMAIN exists in the account; create it as a subdomain if possible
+  local root sub dir
+  DOCROOT=$(domain_docroot "$DOMAIN")
+  if [ -n "$DOCROOT" ]; then say "Domain $DOMAIN exists, docroot $DOCROOT"; return; fi
+  # find an account domain that $DOMAIN is a subdomain of
+  root=$(uapi_json DomainInfo list_domains | json '[d.result.data.main_domain,...d.result.data.addon_domains,...d.result.data.parked_domains].join("\n")' |
+    while read -r r; do if [ -n "$r" ] && [ "${DOMAIN%.$r}" != "$DOMAIN" ]; then echo "$r"; fi; done | awk '{ print length, $0 }' | sort -rn | head -1 | cut -d' ' -f2)
+  [ -n "$root" ] || die "$DOMAIN is not in this account. Add it in cPanel (Domains) first, or use a subdomain of one of your domains."
+  sub="${DOMAIN%.$root}"; dir="$DOMAIN"
+  say "Creating subdomain $DOMAIN (docroot ~/$dir) ..."
+  uapi_ok SubDomain addsubdomain domain="$sub" rootdomain="$root" dir="$dir" || die "could not create subdomain $DOMAIN"
+  DOCROOT=$(domain_docroot "$DOMAIN")
+  [ -n "$DOCROOT" ] || DOCROOT="$HOME/$dir"
+}
+
+setup_postgres() { # creates <user>_n8n database + user; writes DB_* lines to stdout
+  local name="${USER}_n8n" pw
+  pw=$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 28)
+  uapi_ok Postgresql create_database name="$name" >/dev/null 2>&1 || say "  (database $name exists, reusing)" >&2
+  uapi_ok Postgresql create_user name="$name" password="$pw" >/dev/null 2>&1 ||
+    uapi_ok Postgresql set_password user="$name" password="$pw" || die "could not create PostgreSQL user $name"
+  uapi_ok Postgresql grant_all_privileges user="$name" database="$name" || die "could not grant PostgreSQL privileges"
+  printf 'DB_TYPE=postgresdb\nDB_POSTGRESDB_HOST=localhost\nDB_POSTGRESDB_PORT=5432\nDB_POSTGRESDB_DATABASE=%s\nDB_POSTGRESDB_USER=%s\nDB_POSTGRESDB_PASSWORD=%s\n' "$name" "$name" "$pw"
+}
+
+free_port() {
+  local p i
+  for i in $(seq 1 50); do
+    p=$((20000 + RANDOM % 20000))
+    (echo > "/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }
+  done
+  die "no free local port found"
+}
+
+write_htaccess() { # reverse proxy from the domain to n8n; keeps .well-known for SSL renewal
+  local f="$DOCROOT/.htaccess"
+  mkdir -p "$DOCROOT"
+  [ -f "$f" ] && ! grep -q 'n8n-cpanel' "$f" && cp -p "$f" "$f.before-n8n"
+  cat > "$f" <<EOF
+# n8n-cpanel: reverse proxy to n8n on 127.0.0.1:$PORT (managed by ~/n8n/n8n-cpanel.sh)
+DirectoryIndex disabled
+Options -Indexes
+RewriteEngine On
+RewriteCond %{HTTPS} !=on
+RewriteCond %{REQUEST_URI} !^/\.well-known/
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+RewriteCond %{REQUEST_URI} !^/\.well-known/
+RewriteRule ^(.*)$ http://127.0.0.1:$PORT/\$1 [P,L]
+EOF
+  chmod 644 "$f"
+}
+
+cron_install() { # an account without a crontab makes "crontab -l" fail, which is fine here
+  ( { crontab -l 2>/dev/null || true; } | { grep -vF "$CRON_TAG" || true; }
+    echo "*/5 * * * * $SELF ensure >/dev/null 2>&1 $CRON_TAG"
+    echo "@reboot sleep 60; $SELF ensure >/dev/null 2>&1 $CRON_TAG" ) | crontab -
+}
+cron_remove() { { crontab -l 2>/dev/null || true; } | { grep -vF "$CRON_TAG" || true; } | crontab - || true; }
+
+# ---------- process control -----------------------------------------------------
+
+is_running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; }
+
+start() {
+  [ -f "$ENV_FILE" ] || die "n8n is not installed (no $ENV_FILE)"
+  if is_running; then say "n8n is already running (pid $(cat "$PID_FILE"))"; return; fi
+  use_node
+  mkdir -p "$LOG_DIR"
+  # keep the log small: rotate at 20 MB, keep one old copy
+  [ -f "$LOG_DIR/n8n.log" ] && [ "$(stat -c %s "$LOG_DIR/n8n.log")" -gt 20971520 ] && mv -f "$LOG_DIR/n8n.log" "$LOG_DIR/n8n.log.1"
+  ( set -a; . "$ENV_FILE"; set +a
+    cd "$APP"
+    exec setsid nohup "$APP/node_modules/.bin/n8n" start >> "$LOG_DIR/n8n.log" 2>&1 < /dev/null ) &
+  echo $! > "$PID_FILE"
+  say "n8n started (pid $(cat "$PID_FILE")), log: $LOG_DIR/n8n.log"
+}
+
+stop() {
+  if ! is_running; then say "n8n is not running"; rm -f "$PID_FILE"; return; fi
+  local pid; pid=$(cat "$PID_FILE")
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && { kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid"; }
+  rm -f "$PID_FILE"; say "n8n stopped"
+}
+
+health() { # 0 when n8n answers on its local port
+  local port; port=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE")
+  curl -fsS -m 10 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1
+}
+
+ensure() { # called by cron: start n8n if it is not running (no output unless something happens)
+  [ -f "$ENV_FILE" ] || exit 0
+  exec 9>"$APP/.ensure.lock"; flock -n 9 || exit 0
+  is_running || start
+}
+
+status() {
+  local port domain; port=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE"); domain=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE")
+  use_node
+  say "URL:      https://$domain/"
+  say "Version:  $(node -p "require('$APP/node_modules/n8n/package.json').version" 2>/dev/null || echo '?')"
+  say "Node:     $(node -v)"
+  if is_running; then say "Process:  running (pid $(cat "$PID_FILE"))"; else say "Process:  NOT running"; fi
+  if health; then say "Health:   OK (127.0.0.1:$port/healthz)"; else say "Health:   not answering on 127.0.0.1:$port"; fi
+  say "Data:     $HOME/.n8n ($(du -sh "$HOME/.n8n" 2>/dev/null | cut -f1))"
+}
+
+# ---------- install / update / uninstall ---------------------------------------
+
+# Prebuilt bundles (node_modules built for CloudLinux/glibc 2.34) are published here.
+# Installing from npm on the account itself needs well over 1 GB of RAM, more than
+# most hosting packages allow, so the bundle is the default.
+BUNDLE_BASE="${N8N_BUNDLE_BASE:-https://dl.hostomega.com}"
+
+fetch_meta() { # fetch_meta <version|stable>  -> sets B_VERSION B_NODE B_URL B_SHA
+  local url meta
+  if [ "$1" = stable ] || [ "$1" = latest ]; then url="$BUNDLE_BASE/latest.json"; else url="$BUNDLE_BASE/versions/$1.json"; fi
+  meta=$(curl -fsSL -m 30 "$url") || die "no prebuilt bundle for n8n $1 ($url). Available: stable, or ask your host."
+  export PATH="$(node_bin_dir 18):$PATH"   # any node can parse JSON
+  B_VERSION=$(printf '%s' "$meta" | json 'd.version')
+  B_NODE=$(printf '%s' "$meta" | json 'd.node_major')
+  B_URL=$(printf '%s' "$meta" | json 'd.url')
+  B_SHA=$(printf '%s' "$meta" | json 'd.sha256')
+  [ -n "$B_VERSION" ] && [ -n "$B_URL" ] || die "bad bundle metadata at $url"
+}
+
+bundle_install() { # download, verify and unpack the bundle for $B_VERSION into $APP
+  local tgz="$APP/.download.tar.gz" stage="$APP/.stage"
+  say "Downloading n8n $B_VERSION bundle ..."
+  curl -fSL --retry 3 -m 1800 -o "$tgz" "$B_URL" 2>>"$LOG_DIR/install.log" || die "download failed: $B_URL"
+  [ "$(sha256sum "$tgz" | cut -d' ' -f1)" = "$B_SHA" ] || { rm -f "$tgz"; die "checksum mismatch for $B_URL"; }
+  say "Unpacking ..."
+  rm -rf "$stage"; mkdir -p "$stage"
+  tar -xzf "$tgz" -C "$stage" || die "could not unpack the bundle (disk quota?)"
+  rm -f "$tgz"
+  rm -rf "$APP/node_modules.old"
+  [ -d "$APP/node_modules" ] && mv "$APP/node_modules" "$APP/node_modules.old"
+  mv "$stage/n8n/node_modules" "$APP/node_modules"
+  cp -f "$stage/n8n/package.json" "$APP/package.json"
+  rm -rf "$stage" "$APP/node_modules.old" "$APP/package-lock.json"
+  say "Installed n8n $B_VERSION"
+}
+
+install() {
+  local db=sqlite version=stable tz="Asia/Dhaka" mem=512
+  DOMAIN=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --domain) DOMAIN="$2"; shift 2;;
+      --db) db="$2"; shift 2;;
+      --version) version="$2"; shift 2;;
+      --tz) tz="$2"; shift 2;;
+      --memory) mem="$2"; shift 2;;
+      *) die "unknown option $1";;
+    esac
+  done
+  [ -n "$DOMAIN" ] || die "use --domain n8n.example.com"
+  case "$db" in sqlite|postgres) ;; *) die "--db must be sqlite or postgres";; esac
+  [ ! -f "$ENV_FILE" ] || die "n8n is already installed here ($ENV_FILE). Use update, or uninstall first."
+  need uapi; need crontab; need curl; need openssl
+
+  fetch_meta "$version"
+  local nodedir; nodedir=$(node_bin_dir "$B_NODE")
+  say "n8n $B_VERSION needs Node $B_NODE; using $nodedir"
+  export PATH="$nodedir:$PATH"
+
+  mkdir -p "$APP" "$LOG_DIR"; chmod 700 "$APP"
+  save_self
+
+  ensure_domain
+  PORT=$(free_port)
+
+  local dbenv=""
+  if [ "$db" = postgres ]; then say "Creating PostgreSQL database ..."; dbenv=$(setup_postgres); fi
+
+  bundle_install
+
+  umask 077
+  cat > "$ENV_FILE" <<EOF
+# n8n settings (managed by n8n-cpanel.sh). Restart after editing: ~/n8n/n8n-cpanel.sh restart
+NODE_DIR=$nodedir
+N8N_HOST=$DOMAIN
+N8N_PROTOCOL=https
+N8N_PORT=$PORT
+N8N_LISTEN_ADDRESS=127.0.0.1
+WEBHOOK_URL=https://$DOMAIN/
+N8N_EDITOR_BASE_URL=https://$DOMAIN/
+N8N_PROXY_HOPS=1
+N8N_PUSH_BACKEND=sse
+N8N_ENCRYPTION_KEY=$(openssl rand -hex 32)
+GENERIC_TIMEZONE=$tz
+TZ=$tz
+N8N_DIAGNOSTICS_ENABLED=false
+EXECUTIONS_DATA_PRUNE=true
+EXECUTIONS_DATA_MAX_AGE=168
+N8N_RUNNERS_MAX_CONCURRENCY=2
+UV_THREADPOOL_SIZE=2
+NODE_OPTIONS=--max-old-space-size=$mem
+${dbenv}
+EOF
+  umask 022
+
+  write_htaccess
+  start
+  cron_install
+
+  say "Waiting for n8n to come up ..."
+  local i; for i in $(seq 1 60); do health && break; sleep 3; done
+  if health; then
+    say ""
+    say "n8n is running: https://$DOMAIN/"
+    say "Open it in your browser and create the owner account."
+    say "If the browser warns about the certificate, wait until cPanel AutoSSL has issued one"
+    say "(the domain must already point to this server)."
+  else
+    say "n8n did not answer yet. Check: ~/n8n/n8n-cpanel.sh status   and   tail -50 $LOG_DIR/n8n.log"
+  fi
+}
+
+update() {
+  local version="${1:-stable}"
+  fetch_meta "$version"
+  local nodedir; nodedir=$(node_bin_dir "$B_NODE")
+  sed -i "s#^NODE_DIR=.*#NODE_DIR=$nodedir#" "$ENV_FILE"
+  say "Backing up ~/.n8n to ~/n8n-data-backup-$(date +%Y%m%d%H%M).tar.gz ..."
+  tar -czf "$HOME/n8n-data-backup-$(date +%Y%m%d%H%M).tar.gz" -C "$HOME" .n8n
+  stop
+  bundle_install
+  start
+  # refresh this script too (bash keeps reading the old file, so replacing it is safe)
+  if curl -fsSL -m 60 "$SCRIPT_URL" -o "$SELF.new" 2>/dev/null && grep -q 'n8n-cpanel keepalive' "$SELF.new"; then
+    chmod 700 "$SELF.new"; mv -f "$SELF.new" "$SELF"
+  else rm -f "$SELF.new"; fi
+}
+
+uninstall() {
+  stop; cron_remove
+  local domain docroot; domain=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE" 2>/dev/null || true)
+  if [ -n "$domain" ]; then
+    docroot=$(domain_docroot "$domain")
+    if [ -n "$docroot" ] && grep -q 'n8n-cpanel' "$docroot/.htaccess" 2>/dev/null; then
+      if [ -f "$docroot/.htaccess.before-n8n" ]; then mv -f "$docroot/.htaccess.before-n8n" "$docroot/.htaccess"; else rm -f "$docroot/.htaccess"; fi
+    fi
+  fi
+  rm -rf "$APP/node_modules" "$APP/package.json" "$APP/package-lock.json"
+  if [ "${1:-}" = "--purge" ]; then
+    rm -rf "$HOME/.n8n" "$APP"
+    say "n8n and its data were removed. (A PostgreSQL database, if used, is kept: delete it in cPanel.)"
+  else
+    say "n8n was removed. Your data is kept in ~/.n8n and the settings in $ENV_FILE."
+  fi
+}
+
+case "${1:-}" in
+  install)   shift; install "$@";;
+  start)     start;;
+  stop)      stop;;
+  restart)   stop; start;;
+  status)    status;;
+  ensure)    ensure;;
+  cron)      cron_install; crontab -l;;
+  logs)      tail -n "${2:-100}" "$LOG_DIR/n8n.log";;
+  update)    update "${2:-stable}";;
+  uninstall) uninstall "${2:-}";;
+  *) usage; exit 1;;
+esac
