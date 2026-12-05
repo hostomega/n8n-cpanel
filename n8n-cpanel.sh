@@ -302,8 +302,32 @@ python_setup() { # optional: n8n's Python runner is not in the npm package, so a
   say "Note: Python setup failed (see $LOG_DIR/install.log); the Code node runs JavaScript only."
 }
 
+NEED_MB=3000        # bundle download + unpacked program files
+NEED_INODES=270000  # n8n is about 255,000 files
+
+space_check() { # stop early, with a clear message, when the account cannot hold n8n
+  [ "${N8N_SKIP_SPACE_CHECK:-0}" = 1 ] && return 0
+  local q ml mu il iu free ifree
+  q=$(uapi_json Quota get_quota_info 2>/dev/null || true)
+  if [ -n "$q" ]; then
+    ml=$(printf '%s' "$q" | json 'Math.floor(Number(d.result.data.megabyte_limit)||0)'); mu=$(printf '%s' "$q" | json 'Math.ceil(Number(d.result.data.megabytes_used)||0)')
+    il=$(printf '%s' "$q" | json 'Math.floor(Number(d.result.data.inode_limit)||0)');    iu=$(printf '%s' "$q" | json 'Math.ceil(Number(d.result.data.inodes_used)||0)')
+    if [ "${ml:-0}" -gt 0 ] && [ $((ml - mu)) -lt "$NEED_MB" ]; then
+      die "not enough disk quota: n8n needs about $NEED_MB MB free, this account has $((ml - mu)) MB left of $ml MB. Free some space or ask your hosting company for a bigger plan."
+    fi
+    if [ "${il:-0}" -gt 0 ] && [ $((il - iu)) -lt "$NEED_INODES" ]; then
+      die "not enough file (inode) quota: n8n needs about $NEED_INODES files, this account can create $((il - iu)) more (limit $il). Ask your hosting company to raise the inode limit."
+    fi
+  fi
+  free=$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2 {print $4}'); ifree=$(df -Pi "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')
+  if [ -n "$free" ] && [ "$free" -lt "$NEED_MB" ]; then die "the server disk has only $free MB free; n8n needs about $NEED_MB MB"; fi
+  if [ -n "$ifree" ] && [ "$ifree" -gt 0 ] && [ "$ifree" -lt "$NEED_INODES" ]; then die "the server disk has too few free inodes for n8n"; fi
+  return 0
+}
+
 bundle_install() { # download, verify and unpack the bundle for $B_VERSION into $APP
   local tgz="$APP/.download.tar.gz" stage="$APP/.stage"
+  space_check
   say "Downloading n8n $B_VERSION bundle ..."
   curl -fSL --retry 3 -m 1800 -o "$tgz" "$B_URL" 2>>"$LOG_DIR/install.log" || die "download failed: $B_URL"
   [ "$(sha256sum "$tgz" | cut -d' ' -f1)" = "$B_SHA" ] || { rm -f "$tgz"; die "checksum mismatch for $B_URL"; }
@@ -377,6 +401,7 @@ EXECUTIONS_DATA_PRUNE=true
 EXECUTIONS_DATA_MAX_AGE=168
 N8N_RUNNERS_MAX_CONCURRENCY=2
 N8N_RUNNERS_STDLIB_ALLOW=*
+NODE_FUNCTION_ALLOW_BUILTIN=*
 UV_THREADPOOL_SIZE=2
 NODE_OPTIONS=--max-old-space-size=$mem
 ${dbenv}
@@ -433,8 +458,9 @@ repair() { # repair [requested domain] [version]: re-run of install on an existi
     write_htaccess
   fi
   python_setup
-  # Python Code nodes: allow standard-library imports unless the owner already chose a value
+  # Code nodes: allow built-in modules (JS) and standard-library imports (Python) unless the owner chose a value
   grep -q '^N8N_RUNNERS_STDLIB_ALLOW=' "$ENV_FILE" || set_env N8N_RUNNERS_STDLIB_ALLOW '*'
+  grep -q '^NODE_FUNCTION_ALLOW_BUILTIN=' "$ENV_FILE" || set_env NODE_FUNCTION_ALLOW_BUILTIN '*'
   cron_install >/dev/null
   stop >/dev/null 2>&1 || true
   start
@@ -446,6 +472,7 @@ update() {
   fetch_meta "$version"
   local nodedir; nodedir=$(node_bin_dir "$B_NODE")
   sed -i "s#^NODE_DIR=.*#NODE_DIR=$nodedir#" "$ENV_FILE"
+  space_check   # before stopping anything
   say "Backing up ~/.n8n to ~/n8n-data-backup-$(date +%Y%m%d%H%M).tar.gz ..."
   tar -czf "$HOME/n8n-data-backup-$(date +%Y%m%d%H%M).tar.gz" -C "$HOME" .n8n
   stop

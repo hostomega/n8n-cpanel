@@ -58,6 +58,13 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 | docroot `.htaccess` | proxy rule; the previous one is kept as `.htaccess.before-n8n` |
 | crontab | `*/5 ensure` and `@reboot` keepalive |
 
+## Code node defaults
+
+The installer sets `NODE_FUNCTION_ALLOW_BUILTIN=*` (JavaScript code may `require` Node's built-in
+modules such as `crypto`) and `N8N_RUNNERS_STDLIB_ALLOW=*` (Python, see below). Edit or empty the
+lines in `~/n8n/n8n.env` and restart to tighten this. Binary data (files in workflows) is stored
+on disk, which is n8n's default.
+
 ## Python in the Code node
 
 If the server has Python 3.13 or newer (CloudLinux `alt-python313`, or a system `python3`), the
@@ -83,6 +90,8 @@ It moves back to the UID ports once they are free again.
 
 - CloudLinux alt-nodejs 24 (`/opt/alt/alt-nodejs24`), glibc ≥ 2.34, x86_64.
 - Per account: about 650 MB RAM in use (a 1 GB LVE limit is enough), ~20 threads.
+- Per account: about 3 GB of free disk space and 270,000 free inodes (n8n is ~255,000 files).
+  The installer checks the quota first and stops with a clear message if it is too small.
 - mod_proxy allowed for `.htaccess` `[P]` rules.
 - Shell access enabled for the cPanel user (cPanel Terminal or SSH).
 - Optional: Python 3.13+ (`/opt/alt/python313`) for Python in the Code node.
