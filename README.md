@@ -3,11 +3,25 @@
 Runs [n8n](https://n8n.io) inside a normal cPanel/CloudLinux account: no root, no Docker.
 Apache proxies the domain to n8n on 127.0.0.1 through `.htaccess`, and a cron job keeps it running.
 
-## Install (one command, as the cPanel user over SSH)
+## Requirement: shell (SSH) access
+
+The installer runs as the cPanel user in a shell, so the account needs **shell access**.
+If cPanel has no **Terminal** and SSH logins are refused, shell access is not enabled for your
+account: contact your hosting company and ask them to enable it (Shell / SSH access, jailed
+shell is fine). Root access is not needed.
+
+## Install
+
+1. Log in to cPanel.
+2. Open **cPanel > Advanced > Terminal** (or connect with SSH as the cPanel user).
+3. Paste this command, with your own domain or subdomain, and press Enter:
 
 ```bash
 curl -fsSL https://dl.hostomega.com/n8n.sh | bash -s -- install --domain n8n.example.com
 ```
+
+4. Wait until it prints `n8n is running: https://n8n.example.com/` (2–3 minutes).
+5. Open that address in your browser and create the owner account right away.
 
 The same script from GitHub:
 
@@ -20,7 +34,7 @@ Options: `--db sqlite|postgres` (default sqlite), `--version 2.49.9` (default: l
 
 - The domain must point to the server. The subdomain is created if missing; SSL comes from AutoSSL.
 - Install takes 2–3 minutes: a prebuilt bundle (~400 MB) is downloaded, nothing is compiled.
-- Then open the domain in a browser and create the owner account right away.
+- Running the same command again is safe (see below).
 
 ## Manage
 
@@ -55,7 +69,8 @@ It moves back to the UID ports once they are free again.
 
 - CloudLinux alt-nodejs 24 (`/opt/alt/alt-nodejs24`), glibc ≥ 2.34, x86_64.
 - Per account: about 650 MB RAM in use (a 1 GB LVE limit is enough), ~20 threads.
-- mod_proxy allowed for `.htaccess` `[P]` rules, SSH access for the user.
+- mod_proxy allowed for `.htaccess` `[P]` rules.
+- Shell access enabled for the cPanel user (cPanel Terminal or SSH).
 
 ## Bundles and releases
 
