@@ -72,11 +72,26 @@ on disk, which is n8n's default.
 |---|---|
 | `NODE_ENV=production`, `N8N_RELEASE_TYPE=stable` | no stack traces with server paths in error responses, no "[DEV]" in the page title |
 | `N8N_PAYLOAD_SIZE_MAX=8` (MB) | a larger request body is refused instead of exhausting the account's memory and taking n8n down |
+| a 413 rule in `.htaccess` | a request whose `Content-Length` is over that limit gets a clear "413 Request Entity Too Large" from the web server; it follows `N8N_PAYLOAD_SIZE_MAX` at every start |
 | `N8N_RESTRICT_FILE_ACCESS_TO=~/n8n-files` | file nodes work inside this folder only |
 
 All of them are lines in `~/n8n/n8n.env`; change a value and restart. A line that is already there
 is never overwritten by `install` or `repair`. With a 1 GB memory limit keep the payload limit
 low; raise it only together with the account's memory limit.
+
+## Optional settings (off by default)
+
+n8n 2 ships with these closed, and the installer leaves them closed. Add the line to
+`~/n8n/n8n.env` and run `~/n8n/n8n-cpanel.sh restart` to open one.
+
+| Line in `n8n.env` | What it opens | Mind |
+|---|---|---|
+| `NODE_FUNCTION_ALLOW_EXTERNAL=lodash,moment` | `require()` of those npm packages in the JavaScript Code node | Name the packages. `*` opens every package n8n itself depends on. |
+| `NODES_EXCLUDE=[]` | the Execute Command and Local File Trigger nodes | A workflow can then run any shell command as your cPanel user. Do not combine with webhooks that take outside input. |
+| `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` | `$env` in expressions and the Code node | Not recommended: n8n's own environment holds the encryption key and the database password, and every workflow could read them. |
+
+A request over the payload limit that arrives without a `Content-Length` header (chunked upload)
+still reaches n8n, which answers it with a 500.
 
 ## Python in the Code node
 

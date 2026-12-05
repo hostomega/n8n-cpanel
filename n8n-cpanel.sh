@@ -142,10 +142,33 @@ free_port() {
   die "no free local port found"
 }
 
+ge_regex() { # ge_regex N -> a regex that matches every integer >= N (LiteSpeed has no numeric compare)
+  local n=$1 k=${#1} i d out="[1-9][0-9]{${#1},}|$1"
+  for ((i = 0; i < k; i++)); do
+    d=${n:i:1}
+    [ "$d" -lt 9 ] || continue
+    out="$out|${n:0:i}[$((d + 1))-9]"
+    [ $((k - i - 1)) -gt 0 ] && out="$out[0-9]{$((k - i - 1))}"
+  done
+  printf '^(%s)$' "$out"
+}
+
+payload_mb() { # N8N_PAYLOAD_SIZE_MAX from n8n.env when it is a whole number, else empty
+  sed -n 's/^N8N_PAYLOAD_SIZE_MAX=\([0-9][0-9]*\)$/\1/p' "$ENV_FILE" 2>/dev/null | tail -1
+}
+
 write_htaccess() { # reverse proxy from the domain to n8n; keeps .well-known for SSL renewal
-  local f="$DOCROOT/.htaccess"
+  local f="$DOCROOT/.htaccess" mb limit=""
   mkdir -p "$DOCROOT"
   [ -f "$f" ] && ! grep -q 'n8n-cpanel' "$f" && cp -p "$f" "$f.before-n8n"
+  # A request body over n8n's limit gets a clear 413 here instead of a 500 from n8n.
+  mb=$(payload_mb)
+  if [ -n "$mb" ]; then
+    limit="# n8n-cpanel payload limit: $mb MB
+RewriteCond %{HTTP:Content-Length} $(ge_regex $((mb * 1048576 + 1)))
+RewriteRule ^ - [R=413,L]
+"
+  fi
   cat > "$f" <<EOF
 # n8n-cpanel: reverse proxy to n8n on 127.0.0.1:$PORT (managed by ~/n8n/n8n-cpanel.sh)
 DirectoryIndex disabled
@@ -154,7 +177,7 @@ RewriteEngine On
 RewriteCond %{HTTPS} !=on
 RewriteCond %{REQUEST_URI} !^/\.well-known/
 RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
-RewriteCond %{REQUEST_URI} !^/\.well-known/
+${limit}RewriteCond %{REQUEST_URI} !^/\.well-known/
 RewriteRule ^(.*)$ http://127.0.0.1:$PORT/\$1 [P,L]
 EOF
   chmod 644 "$f"
@@ -206,11 +229,23 @@ ports_check() { # run before every start: make sure our two ports are free, move
   fi
 }
 
+limit_check() { # run before every start: the 413 rule in .htaccess follows N8N_PAYLOAD_SIZE_MAX
+  local mb have
+  mb=$(payload_mb)
+  DOMAIN=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE"); DOCROOT=$(domain_docroot "$DOMAIN")
+  [ -n "$DOCROOT" ] && grep -q 'n8n-cpanel' "$DOCROOT/.htaccess" 2>/dev/null || return 0
+  have=$(sed -n 's/^# n8n-cpanel payload limit: \([0-9]*\) MB$/\1/p' "$DOCROOT/.htaccess")
+  [ "$mb" = "$have" ] && return 0
+  PORT=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE")
+  write_htaccess; say "Request size limit in $DOCROOT/.htaccess: ${mb:-none} MB"
+}
+
 start() {
   [ -f "$ENV_FILE" ] || die "n8n is not installed (no $ENV_FILE)"
   if is_running; then say "n8n is already running (pid $(cat "$PID_FILE"))"; return; fi
   use_node
   ports_check
+  limit_check || true
   mkdir -p "$LOG_DIR"
   # keep the log small: rotate at 20 MB, keep one old copy
   [ -f "$LOG_DIR/n8n.log" ] && [ "$(stat -c %s "$LOG_DIR/n8n.log")" -gt 20971520 ] && mv -f "$LOG_DIR/n8n.log" "$LOG_DIR/n8n.log.1"
