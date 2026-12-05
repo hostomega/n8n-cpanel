@@ -47,7 +47,13 @@ EOF2
 save_self() { # keep a copy of this script in ~/n8n for cron and later commands
   local tmp="$SELF.new"
   if [ -f "$0" ] && grep -q 'n8n-cpanel keepalive' "$0" 2>/dev/null; then
-    [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" = "$SELF" ] && return 0
+    if [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" = "$SELF" ]; then
+      # already the installed copy: refresh it from the web when possible (bash keeps reading the old file)
+      if curl -fsSL -m 60 "$SCRIPT_URL" -o "$tmp" 2>/dev/null && grep -q 'n8n-cpanel keepalive' "$tmp"; then
+        chmod 700 "$tmp"; mv -f "$tmp" "$SELF"
+      else rm -f "$tmp"; fi
+      return 0
+    fi
     cp -f "$0" "$tmp"
   else # run through a pipe (curl ... | bash): fetch the script itself
     curl -fsSL -m 60 "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; die "cannot download $SCRIPT_URL"; }
@@ -433,7 +439,12 @@ repair() { # repair [requested domain] [version]: re-run of install on an existi
   DOMAIN=$(sed -n 's/^N8N_HOST=//p' "$ENV_FILE")
   PORT=$(sed -n 's/^N8N_PORT=//p' "$ENV_FILE")
   need uapi; need crontab; need curl
+  local before; before=$(cksum < "$SELF" 2>/dev/null || true)
   save_self
+  if [ "${N8N_REEXEC:-0}" != 1 ] && [ "$(cksum < "$SELF")" != "$before" ]; then
+    say "Installer updated; continuing with the new version."
+    N8N_REEXEC=1 exec bash "$SELF" install ${want:+--domain "$want"} --version "$version"
+  fi
   if [ -n "$want" ] && [ "$want" != "$DOMAIN" ]; then
     say "n8n is installed for $DOMAIN; moving it to $want (workflows and data are kept)."
     restore_htaccess "$DOMAIN"
